@@ -2,9 +2,13 @@ package auction
 
 import (
 	"context"
+	"os"
+	"time"
 	"fullcycle-auction_go/configuration/logger"
 	"fullcycle-auction_go/internal/entity/auction_entity"
 	"fullcycle-auction_go/internal/internal_error"
+
+	"go.mongodb.org/mongo-driver/bson"
 
 	"go.mongodb.org/mongo-driver/mongo"
 )
@@ -19,12 +23,14 @@ type AuctionEntityMongo struct {
 	Timestamp   int64                           `bson:"timestamp"`
 }
 type AuctionRepository struct {
-	Collection *mongo.Collection
+	Collection      *mongo.Collection
+	auctionInterval time.Duration
 }
 
 func NewAuctionRepository(database *mongo.Database) *AuctionRepository {
 	return &AuctionRepository{
-		Collection: database.Collection("auctions"),
+		Collection:      database.Collection("auctions"),
+		auctionInterval: getAuctionInterval(),
 	}
 }
 
@@ -46,5 +52,32 @@ func (ar *AuctionRepository) CreateAuction(
 		return internal_error.NewInternalServerError("Error trying to insert auction")
 	}
 
+	waitDuration := auctionEntity.Timestamp.Add(ar.auctionInterval).Sub(time.Now())
+	if waitDuration <= 0 {
+		go ar.closeAuctionIfActive(context.Background(), auctionEntity.Id)
+	} else {
+		time.AfterFunc(waitDuration, func() {
+			ar.closeAuctionIfActive(context.Background(), auctionEntity.Id)
+		})
+	}
+
 	return nil
+}
+
+func (ar *AuctionRepository) closeAuctionIfActive(ctx context.Context, auctionId string) {
+	filter := bson.M{"_id": auctionId, "status": auction_entity.Active}
+	update := bson.M{"$set": bson.M{"status": auction_entity.Completed}}
+	if _, err := ar.Collection.UpdateOne(ctx, filter, update); err != nil {
+		logger.Error("Error trying to close auction", err)
+	}
+}
+
+func getAuctionInterval() time.Duration {
+	auctionInterval := os.Getenv("AUCTION_INTERVAL")
+	duration, err := time.ParseDuration(auctionInterval)
+	if err != nil {
+		return time.Minute * 5
+	}
+
+	return duration
 }
